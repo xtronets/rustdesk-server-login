@@ -1,0 +1,126 @@
+name: build
+
+on:
+  schedule:
+    - cron: "23 3 * * *" # codziennie sprawdza, czy jest nowe oficjalne wydanie
+  push:
+    branches: [main]
+    paths: ["patch/**", "tests/**", "Dockerfile", ".github/workflows/build.yml"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Wersja rustdesk-server (puste = najnowsza)"
+
+concurrency: build
+
+permissions: {}
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    permissions:
+      packages: read
+      actions: write
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      build: ${{ steps.v.outputs.build }}
+      latest: ${{ steps.v.outputs.latest }}
+    steps:
+      # GitHub wyłącza harmonogram po 60 dniach bez zmian w repozytorium.
+      - name: Podtrzymaj harmonogram
+        if: github.event_name == 'schedule'
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/build.yml/enable"
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - name: Porównaj wersje
+        id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WANTED: ${{ inputs.version }}
+        run: |
+          latest=$(gh api repos/rustdesk/rustdesk-server/releases/latest --jq .tag_name)
+          version=${WANTED:-$latest}
+          [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9]+)?$ ]] || { echo "Dziwna wersja: $version"; exit 1; }
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          owner=${GITHUB_REPOSITORY_OWNER,,}
+          build=true
+          if [ "$GITHUB_EVENT_NAME" = schedule ] \
+             && docker manifest inspect "ghcr.io/$owner/rustdesk-server:$version" >/dev/null 2>&1 \
+             && docker manifest inspect "ghcr.io/$owner/rustdesk-server-s6:$version" >/dev/null 2>&1; then
+            build=false
+          fi
+          {
+            echo "version=$version"
+            echo "build=$build"
+            [ "$version" = "$latest" ] && echo "latest=true" || echo "latest=false"
+          } | tee -a "$GITHUB_OUTPUT"
+
+  # Kompiluje cudzy kod, więc nie ma prawa zapisu do rejestru.
+  build:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: mod
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: rustdesk/rustdesk-server
+          ref: refs/tags/${{ needs.check.outputs.version }}
+          submodules: recursive
+          path: src
+          persist-credentials: false
+      - name: Nałóż łatkę
+        run: python3 mod/patch/apply.py src
+      - name: Kompiluj hbbs
+        working-directory: src
+        run: |
+          cargo install cross --version 0.2.5 --locked
+          cross build --release --all-features --bin hbbs --target x86_64-unknown-linux-musl
+      - name: Test na gotowym pliku
+        run: |
+          python3 -m venv venv
+          venv/bin/pip install -q pynacl grpcio-tools
+          venv/bin/python mod/tests/handshake.py src/target/x86_64-unknown-linux-musl/release/hbbs src
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hbbs
+          path: src/target/x86_64-unknown-linux-musl/release/hbbs
+          if-no-files-found: error
+
+  publish:
+    needs: [check, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      matrix:
+        image: [rustdesk-server, rustdesk-server-s6]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: hbbs
+      - name: Zbuduj i wypchnij obraz
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.check.outputs.version }}
+          LATEST: ${{ needs.check.outputs.latest }}
+          IMAGE: ${{ matrix.image }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          name="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/$IMAGE"
+          docker build --platform linux/amd64 --pull \
+            --build-arg "BASE=rustdesk/$IMAGE:$VERSION" \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            -t "$name:$VERSION" .
+          docker push "$name:$VERSION"
+          if [ "$LATEST" = true ]; then
+            docker tag "$name:$VERSION" "$name:latest"
+            docker push "$name:latest"
+          fi
